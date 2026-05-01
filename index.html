@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Stable Particle Hand Gesture</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+        #video-container { position: absolute; bottom: 20px; right: 20px; width: 180px; border-radius: 10px; border: 2px solid rgba(255,255,255,0.5); transform: scaleX(-1); }
+        #ui { position: absolute; top: 20px; left: 20px; color: white; pointer-events: none; text-shadow: 2px 2px 4px #000; }
+        .hint { font-size: 0.9em; color: #ccc; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <h2 id="status">Sistem Siap</h2>
+    <p id="current-shape">Pola: Sphere</p>
+    <div class="hint">
+        • Kepalkan tangan: Mengumpulkan Energi<br>
+        • Buka kepalan: <b>MELEDAK!</b><br>
+        • Cubit (Pinch): Perbesar Pola<br>
+        • Geser tangan: Menggerakkan Objek
+    </div>
+</div>
+<video id="input-video" style="display:none;"></video>
+<canvas id="video-container"></canvas>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0";
+
+// --- KONFIGURASI ---
+const PARTICLE_COUNT = 6000;
+let handLandmarker;
+let video = document.getElementById("input-video");
+const canvasElement = document.getElementById("video-container");
+const canvasCtx = canvasElement.getContext("2d");
+
+// --- THREE.JS SETUP ---
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const geometry = new THREE.BufferGeometry();
+const posArray = new Float32Array(PARTICLE_COUNT * 3);
+const colorArray = new Float32Array(PARTICLE_COUNT * 3);
+const velocities = new Float32Array(PARTICLE_COUNT * 3); // Untuk efek ledakan
+
+for(let i=0; i<PARTICLE_COUNT*3; i++) {
+    posArray[i] = (Math.random() - 0.5) * 10;
+    velocities[i] = 0;
+}
+
+geometry.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+geometry.setAttribute('color', new THREE.BufferAttribute(colorArray, 3));
+
+const material = new THREE.PointsMaterial({
+    size: 0.04,
+    vertexColors: true,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+});
+
+const points = new THREE.Points(geometry, material);
+scene.add(points);
+camera.position.z = 8;
+
+// --- TEMPLATES ---
+const templates = { sphere: [], heart: [], flower: [], saturn: [] };
+function generateShapes() {
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+        // Sphere
+        const phi = Math.acos(-1 + (2 * i) / PARTICLE_COUNT);
+        const theta = Math.sqrt(PARTICLE_COUNT * Math.PI) * phi;
+        templates.sphere.push(2.5 * Math.cos(theta) * Math.sin(phi), 2.5 * Math.sin(theta) * Math.sin(phi), 2.5 * Math.cos(phi));
+
+        // Heart
+        const t = Math.random() * Math.PI * 2;
+        const xH = 16 * Math.pow(Math.sin(t), 3);
+        const yH = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+        templates.heart.push(xH * 0.15, yH * 0.15, (Math.random() - 0.5) * 0.5);
+
+        // Flower
+        const angle = (i / PARTICLE_COUNT) * Math.PI * 20;
+        const rF = 3 * Math.cos(5/2 * angle);
+        templates.flower.push(rF * Math.cos(angle), rF * Math.sin(angle), (Math.random() - 0.5) * 0.2);
+
+        // Saturn
+        if (i < PARTICLE_COUNT * 0.5) {
+            const sPhi = Math.acos(-1 + (2 * i) / (PARTICLE_COUNT * 0.5));
+            const sTheta = Math.sqrt(PARTICLE_COUNT * 0.5 * Math.PI) * sPhi;
+            templates.saturn.push(1.5 * Math.cos(sTheta) * Math.sin(sPhi), 1.5 * Math.sin(sTheta) * Math.sin(sPhi), 1.5 * Math.cos(sPhi));
+        } else {
+            const rS = 3 + Math.random() * 1.2;
+            const aS = Math.random() * Math.PI * 2;
+            templates.saturn.push(rS * Math.cos(aS), (Math.random() - 0.5) * 0.2, rS * Math.sin(aS));
+        }
+    }
+}
+generateShapes();
+
+// --- STATE MANAGEMENT ---
+let currentTemplate = 'sphere';
+let isFist = false;
+let explosionStrength = 0;
+let smoothHandPos = { x: 0, y: 0, z: 0 };
+const lerpFactor = 0.1; // Kecepatan mengikuti tangan (halus)
+
+async function initHandTracking() {
+    const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm");
+    handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task` },
+        runningMode: "VIDEO", numHands: 1
+    });
+    navigator.mediaDevices.getUserMedia({ video: true }).then(s => {
+        video.srcObject = s;
+        video.play();
+        video.addEventListener("loadeddata", predict);
+    });
+}
+
+function predict() {
+    const results = handLandmarker.detectForVideo(video, performance.now());
+    if (results.landmarks && results.landmarks.length > 0) {
+        const hand = results.landmarks[0];
+        
+        // 1. Smoothing Posisi Tangan (Anti-Kedut)
+        const targetX = (hand[9].x - 0.5) * 15;
+        const targetY = -(hand[9].y - 0.5) * 15;
+        smoothHandPos.x += (targetX - smoothHandPos.x) * 0.1;
+        smoothHandPos.y += (targetY - smoothHandPos.y) * 0.1;
+
+        points.position.set(smoothHandPos.x, smoothHandPos.y, 0);
+
+        // 2. Deteksi Kepalan Tangan (Fist)
+        // Jarak antara ujung jari ke pangkal telapak tangan
+        const thumbTip = hand[4], indexTip = hand[8], middleTip = hand[12], ringTip = hand[16], pinkyTip = hand[20], palm = hand[0];
+        const dist = (p1, p2) => Math.sqrt((p1.x-p2.x)**2 + (p1.y-p2.y)**2);
+        
+        const avgDist = (dist(indexTip, palm) + dist(middleTip, palm) + dist(ringTip, palm) + dist(pinkyTip, palm)) / 4;
+        
+        const wasFist = isFist;
+        isFist = avgDist < 0.12; // Ambang batas kepalan
+
+        // 3. Logika Ledakan
+        if (wasFist && !isFist) {
+            explosionStrength = 1.0; // TRIGGER LEDAKAN
+            const shapes = ['sphere', 'heart', 'flower', 'saturn'];
+            currentTemplate = shapes[Math.floor(Math.random() * shapes.length)];
+            document.getElementById('current-shape').innerText = `Pola: ${currentTemplate.toUpperCase()}`;
+        }
+
+        // 4. Pinch / Zoom        const pinchDist  dist(hand[4], hand[8]);
+        const scale = THREE.MathUtils.mapLinear(pinchDist, 0.02, 0.2, 0.5, 2.5);
+        points.scale.lerp(new THREE.Vector3(scale, scale, scale), 0.1);
+
+        // 5. Warna Dinamis
+        const colorAttr = geometry.attributes.color;
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            colorAttr.setXYZ(i, hand[8].x, 0.5, 1 - hand[8].x);
+        }
+        colorAttr.needsUpdate = true;
+    }
+    requestAnimationFrame(predict);
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    const posAttr = geometry.attributes.position;
+    const targetArray = templates[currentTemplate];
+    
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const ix = i * 3, iy = i * 3 + 1, iz = i * 3 + 2;
+
+        if (isFist) {
+            // Jika mengepal, semua partikel tersedot ke tengah (titik nol tangan)
+            posAttr.array[ix] *= 0.85;
+            posAttr.array[iy] *= 0.85;
+            posAttr.array[iz] *= 0.85;
+        } else {
+            // Gerakan Normal ke Template
+            let targetX = targetArray[ix];
+            let targetY = targetArray[iy];
+            let targetZ = targetArray[iz];
+
+            // Tambahkan sisa kekuatan ledakan jika ada
+            if (explosionStrength > 0.01) {
+                posAttr.array[ix] += (Math.random() - 0.5) * explosionStrength * 5;
+                posAttr.array[iy] += (Math.random() - 0.5) * explosionStrength * 5;
+                posAttr.array[iz] += (Math.random() - 0.5) * explosionStrength * 5;
+            }
+
+            posAttr.array[ix] += (targetX - posAttr.array[ix]) * 0.08;
+            posAttr.array[iy] += (targetY - posAttr.array[iy]) * 0.08;
+            posAttr.array[iz] += (targetZ - posAttr.array[iz]) * 0.08;
+        }
+    }
+    
+    if (explosionStrength > 0) explosionStrength *= 0.9; // Redam ledakan perlahan
+    
+    posAttr.needsUpdate = true;
+    points.rotation.y += 0.005;
+    renderer.render(scene, camera);
+}
+
+initHandTracking();
+animate();
+
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
